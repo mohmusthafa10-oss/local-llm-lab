@@ -92,6 +92,10 @@ class OllamaProvider(L.LLMProvider):
         # Fixed seed and temperature 0 so runs are comparable. (Not exposed in the shared
         # interface, same trade-off as Day 9; it is a constructor option here.)
         self.options = {"temperature": 0, "seed": 42, **(options or {})}
+        # Ollama silently truncates input beyond its default context window (often 4096 tokens). Real
+        # patient records can be longer, so allow raising it: OLLAMA_NUM_CTX=16384 (costs more memory).
+        if os.getenv("OLLAMA_NUM_CTX"):
+            self.options.setdefault("num_ctx", int(os.environ["OLLAMA_NUM_CTX"]))
         self.keep_alive = keep_alive
         self.timeout = timeout
 
@@ -179,6 +183,13 @@ class OllamaProvider(L.LLMProvider):
             log.warning("prompt_eval_count missing (cache hit?); estimating")
             return max(1, len(text) // 4)
         return n
+
+
+def local_router(ledger=None) -> L.Router:
+    """A Router that can ONLY use Ollama. secondary=None means a failed local call raises instead of
+    falling back to a cloud provider, so patient data cannot leave the machine by accident.
+    (Plain Router(primary="ollama") would still default to secondary="openai".)"""
+    return L.Router(primary="ollama", secondary=None, ledger=ledger)
 
 
 # ---- register with the Day 9 router: this is the whole "swap" ---------------------------

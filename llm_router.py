@@ -1,12 +1,12 @@
 """
-llm_router.py - one interface, two providers (Anthropic, OpenAI) behind it.
+llm_router.py - one interface for hosted models (Gemini, Grok, Anthropic, OpenAI).
 
 Rule: vendor SDKs are imported ONLY inside the provider classes below.
 Everything else (router, ledger, eval) sees only `LLMProvider` and `Completion`.
 
-Setup:  pip install anthropic openai tiktoken
-Env:    ANTHROPIC_API_KEY, OPENAI_API_KEY
-        optional model overrides: ANTHROPIC_CHEAP, ANTHROPIC_CAPABLE, OPENAI_CHEAP, OPENAI_CAPABLE
+Setup:  pip install google-genai openai anthropic tiktoken
+Env:    GEMINI_API_KEY, XAI_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY
+        optional model overrides: GEMINI_CHEAP, GEMINI_CAPABLE, GROK_CHEAP, GROK_CAPABLE
 """
 from __future__ import annotations
 
@@ -24,11 +24,16 @@ log = logging.getLogger("llm_router")
 
 
 def _load_dotenv(path: str = ".env") -> None:
-    """Tiny .env reader (no dependency). Real environment variables win over the file."""
-    p = Path(path)
-    if not p.exists():
-        return
-    for line in p.read_text().splitlines():
+    """Tiny .env reader (no dependency). Real environment variables win over the file.
+    Looks in the current directory AND next to this file, so running a script from another folder
+    does not silently lose your API keys."""
+    for p in (Path(path), Path(__file__).resolve().parent / ".env"):
+        if p.exists():
+            _read_env_file(p)
+
+
+def _read_env_file(p: Path) -> None:
+    for line in p.read_text(encoding="utf-8").splitlines():
         line = line.strip()
         if line and not line.startswith("#") and "=" in line:
             k, v = line.split("=", 1)
@@ -48,6 +53,14 @@ TIER_BY_TASK = {
 }
 
 MODEL_CONFIG = {
+    "gemini": {
+        "cheap": os.getenv("GEMINI_CHEAP", "gemini-3.8-flash"),
+        "capable": os.getenv("GEMINI_CAPABLE", "gemini-4-carbon"),
+    },
+    "grok": {
+        "cheap": os.getenv("GROK_CHEAP", "grok-4.7"),
+        "capable": os.getenv("GROK_CAPABLE", "grok-4.7"),
+    },
     "anthropic": {
         "cheap": os.getenv("ANTHROPIC_CHEAP", "claude-haiku-5-5"),
         "capable": os.getenv("ANTHROPIC_CAPABLE", "claude-sonnet-5-5"),
@@ -65,6 +78,10 @@ MODEL_CONFIG = {
 # !! OpenAI rows are UNVERIFIED guesses (the model names are too). If you set HOSTED_PROVIDER=openai,
 # !! look up the real model ids and prices first. Re-check all rows before quoting any cost number.
 PRICES = {
+    # Gemini Developer API paid standard tier, USD per million tokens. These are
+    # the rates in effect on 2026-12-16; Gemini 3.8 Flash rates change 2027-01-01.
+    "gemini-3.8-flash": (0.75, 3.75),
+    "gemini-4-carbon": (4.00, 20.00),
     "claude-haiku-5-5": (0.10, 0.50),
     "claude-sonnet-5-5": (2.00, 10.00),
     "gpt-5-mini": (0.25, 2.00),
@@ -134,11 +151,12 @@ class LLMProvider(abc.ABC):
 class AnthropicProvider(LLMProvider):
     name = "anthropic"
 
-    def __init__(self, model: str):
+    def __init__(self, model: str, temperature: float | None = None):
         import anthropic  # the only place this SDK is imported
 
         self._sdk = anthropic
         self.model = model
+        self.temperature = temperature  # None = vendor default (Day 9 behaviour)
         # max_retries=0: the router owns retry policy, so the SDK must not
         # silently burn time retrying before we fail over.
         self._client = anthropic.Anthropic(max_retries=0)
@@ -151,6 +169,8 @@ class AnthropicProvider(LLMProvider):
         # Also: max_tokens is REQUIRED here, optional elsewhere.
         if system:
             kwargs["system"] = system
+        if self.temperature is not None:
+            kwargs["temperature"] = self.temperature
         t0 = time.perf_counter()
         try:
             resp = self._client.messages.create(**kwargs)
@@ -190,11 +210,12 @@ class AnthropicProvider(LLMProvider):
 class OpenAIProvider(LLMProvider):
     name = "openai"
 
-    def __init__(self, model: str):
+    def __init__(self, model: str, temperature: float | None = None):
         import openai  # the only place this SDK is imported
 
         self._sdk = openai
         self.model = model
+        self.temperature = temperature  # None = vendor default. Reasoning models reject non-default values.
         self._client = openai.OpenAI(max_retries=0)  # same reason as above
         self._enc = None
 
@@ -208,8 +229,9 @@ class OpenAIProvider(LLMProvider):
             # `max_completion_tokens` replaced `max_tokens`. On reasoning models
             # it caps visible AND hidden reasoning tokens, so a low cap can
             # return an empty string with finish_reason "length".
+            extra = {} if self.temperature is None else {"temperature": self.temperature}
             resp = self._client.chat.completions.create(
-                model=self.model, messages=msgs, max_completion_tokens=max_tokens)
+                model=self.model, messages=msgs, max_completion_tokens=max_tokens, **extra)
         # DIFFERENCE 4 (errors): same idea, different class names. Note OpenAI
         # also raises RateLimitError (429) for exhausted QUOTA, which will not
         # clear by waiting. Failing over is right for both.
@@ -244,7 +266,129 @@ class OpenAIProvider(LLMProvider):
         return len(self._enc.encode(text))
 
 
-PROVIDER_CLASSES = {"anthropic": AnthropicProvider, "openai": OpenAIProvider}
+class GeminiProvider(LLMProvider):
+    """Google Gemini Developer API, normalised to the Day 9 provider contract."""
+    name = "gemini"
+
+    def __init__(self, model: str, temperature: float | None = None):
+        from google import genai
+        from google.genai import types
+
+        self._sdk = genai
+        self._types = types
+        self.model = model
+        self.temperature = temperature
+        api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+        if not api_key:
+            raise ValueError("set GEMINI_API_KEY (or GOOGLE_API_KEY) to use Gemini")
+        self._client = genai.Client(
+            api_key=api_key,
+            http_options=types.HttpOptions(timeout=900_000),
+        )
+
+    def _stream(self, messages, system, max_tokens):
+        self._validate(messages)
+        contents = [{"role": "model" if m["role"] == "assistant" else "user",
+                     "parts": [{"text": m["content"]}]} for m in messages]
+        config = self._types.GenerateContentConfig(
+            system_instruction=system or None,
+            max_output_tokens=max_tokens,
+            temperature=self.temperature,
+        )
+        return self._client.models.generate_content_stream(
+            model=self.model, contents=contents, config=config)
+
+    def stream(self, messages, system="", max_tokens=1024):
+        """Yield generated text chunks as Gemini streams them."""
+        try:
+            for chunk in self._stream(messages, system, max_tokens):
+                if chunk.text:
+                    yield chunk.text
+        except self._sdk.errors.APIError as e:
+            code = getattr(e, "code", None)
+            cls = RateLimited if code in (429, 503) else ProviderError
+            raise cls(self.name, f"HTTP {code}: {e}") from e
+        except Exception as e:
+            raise ProviderError(self.name, f"{type(e).__name__}: {e}") from e
+
+    def complete(self, messages, system, max_tokens):
+        started = time.perf_counter()
+        first = None
+        chunks, usage, raw_stop = [], None, "unknown"
+        try:
+            for chunk in self._stream(messages, system, max_tokens):
+                # The SDK may put usage only on the final chunk.
+                usage = getattr(chunk, "usage_metadata", None) or usage
+                candidates = getattr(chunk, "candidates", None) or []
+                if candidates:
+                    reason = getattr(candidates[0], "finish_reason", None)
+                    if reason is not None:
+                        raw_stop = getattr(reason, "name", str(reason)).lower().replace("finishreason.", "")
+                piece = chunk.text or ""
+                if piece:
+                    if first is None:
+                        first = time.perf_counter() - started
+                    chunks.append(piece)
+        except self._sdk.errors.APIError as e:
+            code = getattr(e, "code", None)
+            cls = RateLimited if code in (429, 503) else ProviderError
+            raise cls(self.name, f"HTTP {code}: {e}") from e
+        except ProviderError:
+            raise
+        except Exception as e:
+            raise ProviderError(self.name, f"{type(e).__name__}: {e}") from e
+
+        if usage is None:
+            # No usage metadata is unusual. Ask the same model's counter rather than
+            # returning a misleading zero-cost hosted call.
+            prompt_tokens = self.count_tokens("\n".join(m["content"] for m in messages) + "\n" + system)
+            output_tokens = self.count_tokens("".join(chunks)) if chunks else 0
+        else:
+            prompt_tokens = getattr(usage, "prompt_token_count", 0) or 0
+            output_tokens = (getattr(usage, "candidates_token_count", 0) or 0) + \
+                            (getattr(usage, "thoughts_token_count", 0) or 0)
+
+        text = "".join(chunks)
+        latency = time.perf_counter() - started
+        stop = {"stop": "end", "max_tokens": "max_tokens", "max_tokens_reached": "max_tokens",
+                "safety": "refusal", "recitation": "refusal"}.get(raw_stop, "other")
+        return Completion(text, prompt_tokens, output_tokens, stop, raw_stop, self.name,
+                          self.model, latency, ttft_s=first,
+                          extra={"thoughts_token_count": getattr(usage, "thoughts_token_count", 0) or 0
+                                 if usage is not None else 0})
+
+    def count_tokens(self, text: str) -> int:
+        try:
+            result = self._client.models.count_tokens(model=self.model, contents=text)
+            return result.total_tokens or 0
+        except self._sdk.errors.APIError as e:
+            code = getattr(e, "code", None)
+            cls = RateLimited if code in (429, 503) else ProviderError
+            raise cls(self.name, f"HTTP {code}: {e}") from e
+        except Exception as e:
+            raise ProviderError(self.name, f"{type(e).__name__}: {e}") from e
+
+
+class GrokProvider(OpenAIProvider):
+    """xAI's OpenAI-compatible Chat Completions endpoint. Dummy key is safe for unused config."""
+    name = "grok"
+
+    def __init__(self, model: str, temperature: float | None = None):
+        import openai
+
+        self._sdk = openai
+        self.model = model
+        self.temperature = temperature
+        self._client = openai.OpenAI(
+            api_key=os.getenv("XAI_API_KEY", "dummy"),
+            base_url=os.getenv("XAI_BASE_URL", "https://api.x.ai/v1"),
+            max_retries=0,
+        )
+        self._enc = None
+
+
+PROVIDER_CLASSES = {"anthropic": AnthropicProvider, "openai": OpenAIProvider,
+                    "gemini": GeminiProvider, "grok": GrokProvider}
 
 
 # --------------------------------------------------------------------------

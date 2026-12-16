@@ -22,6 +22,22 @@ def fresh_msg():
     return [{"role": "user", "content": f"[request {uuid.uuid4().hex[:8]}] {PROMPT}"}]
 GB = 1e9
 
+def _windows_ram_gb():
+    try:
+        import ctypes
+        class MS(ctypes.Structure):
+            _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                        ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                        ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                        ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                        ("sullAvailExtendedVirtual", ctypes.c_ulonglong)]
+        m = MS(); m.dwLength = ctypes.sizeof(MS)
+        ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m))
+        return m.ullTotalPhys / GB
+    except Exception:
+        return None
+
+
 def sysinfo():
     info = {"platform": platform.platform(), "cpu_count": os.cpu_count()}
     try:
@@ -32,7 +48,7 @@ def sysinfo():
         try:
             info["ram_total_gb"] = int(subprocess.check_output(["sysctl", "-n", "hw.memsize"])) / GB  # macOS
         except Exception:
-            info["ram_total_gb"] = None  # Windows: fill in by hand
+            info["ram_total_gb"] = _windows_ram_gb()  # Windows; None elsewhere (fill in by hand)
     try:
         info["gpu"] = subprocess.check_output(["nvidia-smi", "--query-gpu=name,memory.total",
                                                "--format=csv,noheader"], text=True).strip()
@@ -74,7 +90,12 @@ def main():
     a = ap.parse_args()
     res = {"machine": sysinfo(), "models": []}
     for m in a.models:
-        print("probing", m); res["models"].append(probe(m, a.runs, 200)); json.dump(res, open("sizing_results.json", "w"), indent=2)
+        print("probing", m)
+        try:
+            res["models"].append(probe(m, a.runs, 200))
+        except L.ProviderError as e:
+            raise SystemExit(f"Cannot probe {m}: {e}\nIs it pulled? Run: ollama pull {m}")
+        json.dump(res, open("sizing_results.json", "w"), indent=2)
     if a.oversized:
         print("probing OVERSIZED", a.oversized, "(may take a long time)")
         before = sysinfo()

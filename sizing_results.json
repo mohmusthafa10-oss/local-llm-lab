@@ -1,0 +1,26 @@
+{
+  "machine": {
+    "platform": "Windows-11-10.0.26300-SP0",
+    "cpu_count": 12,
+    "ram_total_gb": 16.831893504,
+    "gpu": "NVIDIA GeForce RTX 3050 Laptop GPU, 4096 MiB"
+  },
+  "models": [
+    {
+      "model": "llama3.2:3b",
+      "oversized": false,
+      "disk_gb": 2.019393189,
+      "loaded_total_gb": 2.935656282,
+      "vram_gb": 2.347688263,
+      "ram_gb": 0.587968019,
+      "pct_on_gpu": 79.97149657454347,
+      "cold_ttft_s": 154.32502220000606,
+      "cold_load_s": 62.4983528,
+      "warm_ttft_s": 2.3039816000382416,
+      "tokens_per_s": 43.35624132604197,
+      "prompt_eval_s": 0.133828,
+      "output_tokens": 200,
+      "runs": 3
+    }
+  ]
+}
